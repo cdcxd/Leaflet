@@ -1,4 +1,7 @@
-import {LeafletMap, LatLng, Polyline, SVG, Point} from 'leaflet';
+import {
+	LeafletMap, LatLng, LineUtil, Polyline, Polygon, Rectangle, SVG, Canvas, Point, Bounds,
+	EPSG3857, EPSG4326, SimpleCRS, ProjectedCRS, Transformation
+} from 'leaflet';
 import {createContainer, removeMapContainer} from '../../SpecHelper.js';
 
 const oneDecimalMoveTo = /^M-?\d+(\.\d)? -?\d+(\.\d)?L/;
@@ -279,6 +282,88 @@ describe('Polyline', () => {
 			const point2 = polyln.closestLayerPoint(p2);
 
 			expect(point.distance).to.be.lessThan(point2.distance);
+		});
+	});
+
+	describe('#_project', () => {
+		// the layer points of each ring as the renderer projects one point
+		const expected = (layer) => {
+			const out = [];
+			const walk = (latlngs) => {
+				if (LineUtil.isFlat(latlngs)) {
+					out.push(latlngs.map(ll => layer._renderer._latLngToLayerPoint(ll)).map(p => [p.x, p.y]));
+				} else {
+					latlngs.forEach(walk);
+				}
+			};
+			walk(layer._latlngs);
+			return out;
+		};
+		const actual = layer => layer._rings.map(ring => ring.map(p => [p.x, p.y]));
+
+		class TestCRS extends ProjectedCRS {
+			static resolutions = [100, 50, 20, 10, 3];
+			static transformation = new Transformation(1, 1000, -1, 2000);
+			static projection = {
+				bounds: new Bounds([-1000, -2000], [1000, 2000]),
+				project: ({lat, lng}) => new Point(lng * 10, lat * 10),
+				unproject: ({x, y}) => new LatLng(y / 10, x / 10)
+			};
+		}
+
+		[['EPSG3857', EPSG3857], ['EPSG4326', EPSG4326], ['Simple', SimpleCRS], ['a projected CRS', TestCRS]].forEach(([name, crs]) => {
+			it(`projects as the renderer at each zoom, ${name}`, () => {
+				map.remove();
+				map = new LeafletMap(container, {crs, center: [1, 1], zoom: 2, zoomSnap: 0});
+				const layers = [
+					new Polyline([[[55.8, 37.6], [56.1, 38.2]], [[-10, 170], [80, -179], [1, 1]], []]),
+					new Polygon([[[[1, 1], [2, 3], [4, 1]], [[1.5, 1.5], [1.6, 1.6], [1.7, 1.5]]], [[[10, 10], [11, 12], [12, 10]]]]),
+					new Rectangle([[1, 2], [3, 4]]),
+					new Polyline([[1, 1], [3, 3]], {renderer: new Canvas()})
+				].map(layer => layer.addTo(map));
+				for (const zoom of [3, 0.37, 4.123456, 1, 3]) {
+					map.setZoom(zoom, {animate: false});
+					for (const layer of layers) {
+						expect(actual(layer)).to.eql(expected(layer));
+					}
+				}
+			});
+		});
+
+		it('projects rings inserted in place', () => {
+			const polyln = new Polyline([[[55.8, 37.6], [56.1, 38.2]], [[50, 30], [51, 31]]]).addTo(map);
+			polyln._latlngs.unshift([new LatLng(40, 20), new LatLng(41, 21)]);
+			map.setZoom(7, {animate: false});
+			expect(actual(polyln)).to.eql(expected(polyln));
+		});
+
+		it('picks up coordinates changed in place on redraw and on re-add', () => {
+			const polyln = new Polyline([[55.8, 37.6], [56.1, 38.2]]).addTo(map);
+			polyln._latlngs[1].lat = 57;
+			polyln.redraw();
+			expect(actual(polyln)).to.eql(expected(polyln));
+
+			polyln.remove();
+			polyln._latlngs[0].lng = 36;
+			polyln.addTo(map);
+			expect(actual(polyln)).to.eql(expected(polyln));
+		});
+
+		it('keeps no projections once removed', () => {
+			const polyln = new Polyline([[55.8, 37.6], [56.1, 38.2]]).addTo(map);
+			expect(polyln._projected.xy).to.have.length(4);
+			polyln.remove();
+			expect(polyln._projected).to.equal(undefined);
+		});
+
+		it('takes scale 1 where the CRS has no scale, as Transformation', () => {
+			class NoScale extends TestCRS {
+				static resolutions = [1];
+			}
+			map.remove();
+			map = new LeafletMap(container, {crs: NoScale, center: [0, 0], zoom: 0});
+			const polyln = new Polyline([[1, 1], [2, 2]]).addTo(map);
+			expect(actual(polyln)).to.eql(expected(polyln));
 		});
 	});
 
