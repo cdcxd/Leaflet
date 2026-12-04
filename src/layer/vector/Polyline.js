@@ -6,7 +6,6 @@ import {LatLngBounds} from '../../geo/LatLngBounds.js';
 import {Bounds} from '../../geometry/Bounds.js';
 import {Point} from '../../geometry/Point.js';
 import {CRS} from '../../geo/crs/CRS.js';
-import {Transformation} from '../../geometry/Transformation.js';
 import {latLngsToCoords, getFeature} from '../GeoJSONUtil.js';
 
 /** @import {Feature, Geometry, LineString, MultiLineString} from 'geojson' */
@@ -14,8 +13,13 @@ import {latLngsToCoords, getFeature} from '../GeoJSONUtil.js';
 /** @import {LeafletMap} from '../../map/Map.js' */
 
 /**
- * The CRS projections of a polyline's points, for its rings (in order, each from its start).
- * @typedef {{crs: typeof CRS, xy: Float64Array, rings: LatLng[][], starts: number[]}} ProjectedRings
+ * The CRS projections of a polyline's points, kept between zooms.
+ * @typedef {object} ProjectedRings
+ * @property {typeof CRS} crs
+ * @property {Float64Array} xy projected x, y of each point, ring after ring
+ * @property {(LatLng[] | undefined)[]} rings the rings projected, by index
+ * @property {number[]} starts where each ring's points start in xy
+ * @property {Point[][]} points the layer points made for each ring, moved on the next zoom
  */
 
 const defaultOptions = {
@@ -219,7 +223,7 @@ export class Polyline extends Path {
 		return result;
 	}
 
-	// The kept projections (see _projectRing) are of the coordinates as they were: dropped on a redraw, which follows
+	// The kept projections (see _keptProjections) are of the coordinates as they were: dropped on a redraw, which follows
 	// any change of them, and on removal.
 	redraw() {
 		/** @type {ProjectedRings | undefined} */
@@ -235,12 +239,9 @@ export class Polyline extends Path {
 
 	_project() {
 		const pxBounds = new Bounds();
-		/** @type {Point[][] | undefined} */
-		this._lastRings = this._rings;
 		/** @type {Point[][]} */
 		this._rings = [];
 		this._projectLatlngs(this._latlngs, this._rings, pxBounds);
-		this._lastRings = undefined;
 
 		if (this._bounds.isValid() && pxBounds.isValid()) {
 			/** @type {Bounds | undefined} */
@@ -271,95 +272,104 @@ export class Polyline extends Path {
 	 */
 	_projectLatlngs(latlngs, result, projectedBounds) {
 		if (LineUtil.isFlat(latlngs)) {
-			result.push(this._projectRing(latlngs, result, projectedBounds));
+			result.push(this._ringToLayerPoints(latlngs, result, projectedBounds));
 		} else {
 			latlngs.forEach(latlng => this._projectLatlngs(latlng, result, projectedBounds));
 		}
 	}
 
-	// The layer points of a ring. The CRS's projection, the costly part, does not depend on the zoom: the layer keeps it
-	// for the points of its rings, in one buffer, so that a zoom only scales and offsets it.
+	// The layer points of a ring. The CRS's projection, the costly part, does not depend on the zoom, so the layer
+	// keeps it (see _keptProjections) and a zoom only scales and offsets it.
 	/**
 	 * @param {LatLng[]} latlngs
 	 * @param {Point[][]} result the rings projected before it
 	 * @param {Bounds} projectedBounds extended with the ring's points
 	 * @returns {Point[]}
 	 */
-	_projectRing(latlngs, result, projectedBounds) {
+	_ringToLayerPoints(latlngs, result, projectedBounds) {
 		const renderer = this._renderer,
-		crs = this._map.options.crs,
-		t = crs.transformation,
-		own = result === this._rings,
 		k = result.length,
-		len = latlngs.length;
-		/** @type {ProjectedRings | undefined} */
-		let c = this._projected;
-
-		// a CRS that projects otherwise
-		const plain = crs.latLngToPoint === CRS.latLngToPoint && t._transform === Transformation.prototype._transform;
-		if (own && k === 0) {
-			if (!plain) {
-				c = this._projected = undefined;
-			} else if (c?.crs !== crs || c.xy.length !== 2 * countPoints(this._latlngs)) {
-				c = this._projected = {crs, xy: new Float64Array(2 * countPoints(this._latlngs)), rings: [], starts: [0]};
-			}
-		}
-		const start = c?.starts[k];
-		// or not one of the layer's rings (as a plugin may project), or past the buffer
-		if (!plain || !own || !c || start === undefined || 2 * (start + len) > c.xy.length) {
+		// only the layer's own rings, not others a plugin may project
+		c = result === this._rings ? this._keptProjections(latlngs, k) : undefined;
+		if (!c) {
 			const ring = latlngs.map(latlng => renderer._latLngToLayerPoint(latlng));
 			ring.forEach(r => projectedBounds.extend(r));
 			return ring;
 		}
 
-		// the ring kept at this place, or another: then the rings after it are projected again too
-		const fresh = c.rings[k] !== latlngs || c.starts[k + 1] - start !== len;
-		if (fresh) {
-			c.rings.length = k;
-			c.rings.push(latlngs);
-			c.starts.length = k + 1;
-			c.starts.push(start + len);
-		}
-
-		const xy = c.xy,
-		scale = crs.scale(renderer._pathZoom) || 1,
+		const {xy} = c,
+		t = c.crs.transformation,
+		start = c.starts[k],
+		len = latlngs.length,
+		scale = c.crs.scale(renderer._pathZoom),
 		origin = renderer._pathOrigin,
-		// the points of the last projection are moved rather than made again: a million new points cost more than
-		// projecting them
-		last = this._lastRings?.[k],
+		// the points made for this ring on the last zoom are moved rather than made again: a million new points cost
+		// more than projecting them
+		last = c.points[k],
 		reuse = last?.length === len,
 		ring = reuse ? last : new Array(len);
 		let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
 
 		for (let i = 0; i < len; i++) {
-			const j = 2 * (start + i);
-			let p;
-			if (fresh) {
-				p = crs.projection.project(new LatLng(latlngs[i]));
-				xy[j] = p.x;
-				xy[j + 1] = p.y;
-			}
+			const j = 2 * (start + i),
+			p = reuse ? ring[i] : (ring[i] = new Point(0, 0));
+			p.x = xy[j];
+			p.y = xy[j + 1];
 			// as crs.latLngToPoint and the renderer's offset
-			const x = scale * (t._a * xy[j] + t._b) - origin.x,
-			y = scale * (t._c * xy[j + 1] + t._d) - origin.y;
-			if (reuse) {
-				p = ring[i];
-			} else {
-				p ??= new Point(0, 0);
-				ring[i] = p;
-			}
-			p.x = x;
-			p.y = y;
+			t._transform(p, scale)._subtract(origin);
+			const x = p.x, y = p.y;
 			minX = Math.min(minX, x);
 			minY = Math.min(minY, y);
 			maxX = Math.max(maxX, x);
 			maxY = Math.max(maxY, y);
 		}
+		c.points[k] = ring;
 		if (len) {
 			projectedBounds.extend(new Point(minX, minY));
 			projectedBounds.extend(new Point(maxX, maxY));
 		}
 		return ring;
+	}
+
+	// The kept projections, with the k-th ring's points: kept from before if the ring at that place is the same array of
+	// the same length, else projected now (and the rings after it on their turn). Undefined for a CRS with its own
+	// latLngToPoint, or a ring beyond the points counted.
+	/**
+	 * @param {LatLng[]} latlngs
+	 * @param {number} k
+	 * @returns {ProjectedRings | undefined}
+	 */
+	_keptProjections(latlngs, k) {
+		const crs = this._map.options.crs,
+		len = latlngs.length;
+		let c = this._projected;
+		if (k === 0) {
+			const n = 2 * countPoints(this._latlngs);
+			if (crs.latLngToPoint !== CRS.latLngToPoint) {
+				c = undefined;
+			} else if (c?.crs !== crs || c.xy.length !== n) {
+				// arrays of the right size: a layer of a few points shouldn't carry room for 17 rings
+				const r = countRings(this._latlngs);
+				c = {crs, xy: new Float64Array(n), rings: new Array(r), starts: new Array(r + 1), points: new Array(r)};
+				c.starts[0] = 0;
+			}
+			this._projected = c;
+		}
+		const start = c?.starts[k];
+		if (!c || start === undefined || 2 * (start + len) > c.xy.length) { return undefined; }
+
+		if (c.rings[k] !== latlngs || c.starts[k + 1] - start !== len) {
+			// recorded once projected, so that a projection that throws leaves nothing half done
+			c.rings.fill(undefined, k);
+			for (let i = 0; i < len; i++) {
+				const p = crs.projection.project(new LatLng(latlngs[i]));
+				c.xy[2 * (start + i)] = p.x;
+				c.xy[2 * (start + i) + 1] = p.y;
+			}
+			c.rings[k] = latlngs;
+			c.starts[k + 1] = start + len;
+		}
+		return c;
 	}
 
 	// clip polyline by renderer bounds so that we have less to render for performance
@@ -455,4 +465,14 @@ function countPoints(latlngs) {
 	return LineUtil.isFlat(latlngs) ?
 		latlngs.length :
 		/** @type {NestedCoords<LatLng>[]} */ (latlngs).reduce((n, ring) => n + countPoints(ring), 0);
+}
+
+/**
+ * @param {NestedCoords<LatLng>} latlngs
+ * @returns {number}
+ */
+function countRings(latlngs) {
+	return LineUtil.isFlat(latlngs) ?
+		1 :
+		/** @type {NestedCoords<LatLng>[]} */ (latlngs).reduce((n, ring) => n + countRings(ring), 0);
 }

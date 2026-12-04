@@ -118,7 +118,10 @@ export class Path extends Layer {
 		this._renderer._removePath(this);
 	}
 
-	/** Redraws the layer. Sometimes useful after you changed the coordinates that the path uses. */
+	/**
+	 * Redraws the layer. Call it after changing the coordinates that the path uses in place (`setLatLngs` and
+	 * `addLatLng` redraw by themselves).
+	 */
 	redraw() {
 		if (this._map) {
 			this._renderer._updatePath(this);

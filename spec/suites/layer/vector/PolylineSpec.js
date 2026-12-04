@@ -356,6 +356,71 @@ describe('Polyline', () => {
 			expect(polyln._projected).to.equal(undefined);
 		});
 
+		it('projects again after a projection that throws', () => {
+			let throwAt;
+			class Throwing extends EPSG3857 {
+				static projection = {
+					...EPSG3857.projection,
+					project(latlng) {
+						if (latlng.lat === throwAt) {
+							throwAt = undefined;
+							throw new Error('once');
+						}
+						return EPSG3857.projection.project(latlng);
+					}
+				};
+			}
+			map.remove();
+			map = new LeafletMap(container, {crs: Throwing, center: [2, 2], zoom: 4});
+			const polyln = new Polyline([[1, 1], [2, 2], [3, 3], [4, 4]]).addTo(map);
+			throwAt = 3;
+			expect(() => polyln.redraw()).to.throw('once');
+			map.setZoom(5, {animate: false});
+			expect(actual(polyln)).to.eql(expected(polyln));
+		});
+
+		it('survives a projection that projects the layer again', () => {
+			const reenter = {layer: undefined};
+			class Reentrant extends EPSG4326 {
+				static projection = {
+					...EPSG4326.projection,
+					project(latlng) {
+						if (reenter.layer && latlng.lat === 3) {
+							const layer = reenter.layer;
+							reenter.layer = undefined;
+							layer._project();
+						}
+						return EPSG4326.projection.project(latlng);
+					}
+				};
+			}
+			map.remove();
+			map = new LeafletMap(container, {crs: Reentrant, center: [2, 2], zoom: 4});
+			const polyln = new Polyline([[[1, 1], [2, 2], [3, 3], [4, 4]], [[5, 5], [6, 6]]]).addTo(map);
+			reenter.layer = polyln;
+			polyln.redraw();
+			expect(actual(polyln)).to.eql(expected(polyln));
+			map.setZoom(6, {animate: false});
+			expect(actual(polyln)).to.eql(expected(polyln));
+		});
+
+		it('moves no points of rings a subclass adds', () => {
+			// a tick from each ring's first two points, from zoom 6
+			class Ticked extends Polyline {
+				_projectLatlngs(latlngs, result, projectedBounds) {
+					super._projectLatlngs(latlngs, result, projectedBounds);
+					if (LineUtil.isFlat(latlngs) && this._map.getZoom() >= 6) {
+						const ring = result.at(-1);
+						result.push([ring[0], ring[1]]);
+					}
+				}
+			}
+			const polyln = new Ticked([[[1, 1], [2, 2]], [[5, 5], [6, 6]]]).addTo(map);
+			map.setZoom(6, {animate: false});
+			map.setZoom(5, {animate: false});
+			expect(actual(polyln)).to.eql(expected(polyln));
+		});
+
 		it('takes scale 1 where the CRS has no scale, as Transformation', () => {
 			class NoScale extends TestCRS {
 				static resolutions = [1];
